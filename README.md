@@ -4,7 +4,7 @@ A small stdio [MCP](https://modelcontextprotocol.io) server that AI apps (Claude
 
 It holds no Zotero logic. It:
 
-- serves the tool list from `tools.json` next to the executable, so the list is the same whether or not Zotero is running;
+- serves the tool list from `tools.json` next to the executable, so the list is the same whether or not Zotero is running, and server instructions: built-in ones, or Zotero's from `tools.json`;
 - forwards each tool call as MCP JSON-RPC to `POST http://127.0.0.1:<port>/mcp` on the running Zotero;
 - starts Zotero when it isn't running, using the command Zotero recorded, in its own process group, and waits for it;
 - turns every failure (Zotero not installed, not running, too old, waiting for the user to approve a request) into a tool result the model can read and relay. The one exception is a panic: release builds abort, and the AI app sees the server exit.
@@ -30,8 +30,13 @@ Logs go to stderr.
 `tools.json`, next to the executable:
 
 ```json
-{ "tools": [ { "name": "…", "description": "…", "inputSchema": { "type": "object" } } ] }
+{
+  "instructions": "…",
+  "tools": [ { "name": "…", "description": "…", "inputSchema": { "type": "object" } } ]
+}
 ```
+
+`instructions` is optional and replaces the built-in server instructions. Apps that load tool definitions only when the model searches for them show the instructions up front, so they should say what the tools are for.
 
 `zotero-mcp.json`, in the profile directory, rewritten on every Zotero launch. It's read on every call, and again while waiting for a started Zotero, so a profile created or a port changed after this server started is picked up. `version` is the file format; a sidecar with a format this build doesn't know is reported to the model as an error instead of being misread. Adding fields doesn't need a new format.
 

@@ -299,6 +299,36 @@ fn lists_tools_from_file_in_both_protocol_eras_without_zotero() {
 }
 
 #[test]
+fn gives_its_instructions_unless_tools_json_has_its_own() {
+	let fixture = Fixture::new();
+	let instructions_of = |fixture: &Fixture| {
+		let mut legacy = fixture.spawn();
+		let response = legacy.request(
+			"initialize",
+			json!({
+				"protocolVersion": "2025-11-25",
+				"capabilities": {},
+				"clientInfo": { "name": "legacy-app", "version": "0" }
+			}),
+		);
+		let mut modern = fixture.spawn();
+		let discovered = modern.request("server/discover", json!({ "_meta": modern_meta() }));
+		assert_eq!(
+			discovered["result"]["instructions"], response["result"]["instructions"],
+			"{discovered}"
+		);
+		response["result"]["instructions"].as_str().unwrap().to_owned()
+	};
+
+	assert!(instructions_of(&fixture).starts_with("Zotero is the user's reference manager"));
+
+	let mut tools: Value = serde_json::from_str(TOOLS).unwrap();
+	tools["instructions"] = json!("Use the Zotero tools.");
+	std::fs::write(fixture.path().join("tools.json"), tools.to_string()).unwrap();
+	assert_eq!(instructions_of(&fixture), "Use the Zotero tools.");
+}
+
+#[test]
 fn exits_with_an_error_for_missing_or_invalid_tools_json() {
 	let fixture = Fixture::new();
 	let tools_json = fixture.path().join("tools.json");

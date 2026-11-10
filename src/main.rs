@@ -2,7 +2,8 @@
 //! tool calls to the MCP endpoint of a running Zotero.
 //!
 //! - Tool definitions come from `tools.json` next to the executable, so the
-//!   list is available even when Zotero isn't running.
+//!   list is available even when Zotero isn't running. So do the server
+//!   instructions, if Zotero gives any; otherwise the built-in ones are used.
 //! - Tool calls are forwarded to `http://127.0.0.1:<port>/mcp`. The port and
 //!   the command that starts Zotero come from the sidecar file Zotero writes
 //!   into its profile directory on every launch.
@@ -31,6 +32,16 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 const DOWNLOAD_URL: &str = "https://www.zotero.org/download/";
+
+/// Server instructions, unless `tools.json` has its own. Apps that load tool
+/// definitions only when the model searches for them show these up front, so
+/// they say what the tools are for, not how to use particular ones: Zotero
+/// can change the tools without a new release of this server.
+const DEFAULT_INSTRUCTIONS: &str = "Zotero is the user's reference manager: their library of \
+	papers, books and other sources, with PDFs and other files, annotations, notes, collections \
+	and tags. Use these tools to find and read the user's sources, cite them in a citation \
+	style, and add or organize items in their library. They work on the Zotero app on the \
+	user's computer, which is started if it isn't running.";
 
 /// Stdio MCP server that connects AI apps to a running Zotero
 #[derive(Parser)]
@@ -71,11 +82,14 @@ enum StartupError {
 	Join(#[from] tokio::task::JoinError),
 }
 
-fn load_tools(path: &Path) -> Result<Vec<Tool>, StartupError> {
-	#[derive(serde::Deserialize)]
-	struct ToolsFile {
-		tools: Vec<Tool>,
-	}
+#[derive(serde::Deserialize)]
+struct ToolsFile {
+	/// Replaces [`DEFAULT_INSTRUCTIONS`]
+	instructions: Option<String>,
+	tools: Vec<Tool>,
+}
+
+fn load_tools(path: &Path) -> Result<ToolsFile, StartupError> {
 	let text = std::fs::read_to_string(path).map_err(|source| StartupError::ToolsUnreadable {
 		path: path.to_owned(),
 		source,
@@ -107,10 +121,11 @@ fn load_tools(path: &Path) -> Result<Vec<Tool>, StartupError> {
 			return Err(invalid("inputSchema must have \"type\": \"object\""));
 		}
 	}
-	Ok(file.tools)
+	Ok(file)
 }
 
 struct Server {
+	instructions: String,
 	tools: Vec<Tool>,
 	/// From `--profile`. Otherwise the default profile is looked up on every
 	/// call, so a profile created after this server started is found.
@@ -315,7 +330,7 @@ impl ServerHandler for Server {
 	fn get_info(&self) -> ServerConfig {
 		let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
 		info.server_info = Implementation::new("zotero", env!("CARGO_PKG_VERSION"));
-		info
+		info.with_instructions(self.instructions.clone())
 	}
 
 	async fn list_tools(
@@ -383,9 +398,10 @@ async fn run(options: Options) -> Result<(), StartupError> {
 	};
 	// Fail at startup rather than serve an empty list: the AI app then shows
 	// the server as failed, with this message in its log
-	let tools = load_tools(&tools_file)?;
+	let file = load_tools(&tools_file)?;
 	let server = Arc::new(Server {
-		tools,
+		instructions: file.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_owned()),
+		tools: file.tools,
 		profile_dir: options.profile_dir,
 		client: zotero::Client::new(),
 		call_timeout,
