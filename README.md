@@ -55,7 +55,7 @@ One HTTP/1.1 `POST /mcp` per tool call, with `Host: 127.0.0.1:<port>`, no `Origi
 
 Zotero identifies the AI app by `clientInfo.name` (for example `claude-code`), for per-app permissions. Apps name themselves, so this identifies an app rather than authenticating it: any local process can claim any name.
 
-Zotero answers with a JSON-RPC response for the same `id`; anything else, including a redirect, is reported as an error. A 404 means the endpoint is missing or turned off. Complete results and `input_required` results (for 2026-07-28 clients) are passed back; task results aren't supported yet.
+Zotero answers with a JSON-RPC response for the same `id`; anything else, including a redirect, is reported as an error. A 404 without a JSON-RPC error means the endpoint is missing or turned off; one with an error means Zotero doesn't implement the method, and the error is reported. Complete results and `input_required` results (for 2026-07-28 clients) are passed back; task results aren't supported yet.
 
 ## Building
 

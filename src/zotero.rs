@@ -87,9 +87,6 @@ impl Client {
 
 		let response = request.send().await.map_err(classify)?;
 		let status = response.status();
-		if status == reqwest::StatusCode::NOT_FOUND {
-			return Err(Error::NoEndpoint);
-		}
 		let bytes = response.bytes().await.map_err(classify)?;
 		parse_body(status, id, &bytes)
 	}
@@ -106,6 +103,9 @@ fn classify(e: reqwest::Error) -> Error {
 }
 
 /// Check the JSON-RPC response envelope and return `result`.
+///
+/// A 404 is [`Error::NoEndpoint`] unless it carries a JSON-RPC error, which is
+/// how Zotero answers a method it doesn't implement.
 fn parse_body(status: reqwest::StatusCode, id: u64, body: &[u8]) -> Result<Value, Error> {
 	let unexpected = || {
 		Error::Other(format!(
@@ -114,6 +114,9 @@ fn parse_body(status: reqwest::StatusCode, id: u64, body: &[u8]) -> Result<Value
 		))
 	};
 	let Ok(Value::Object(mut message)) = serde_json::from_slice::<Value>(body) else {
+		if status == reqwest::StatusCode::NOT_FOUND {
+			return Err(Error::NoEndpoint);
+		}
 		return Err(unexpected());
 	};
 	if message.get("jsonrpc") != Some(&Value::from("2.0")) || message.get("id") != Some(&Value::from(id)) {
@@ -148,6 +151,19 @@ mod tests {
 			r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Unknown tool"}}"#,
 		);
 		assert!(matches!(rpc_error, Err(Error::Other(text)) if text == "Zotero: Unknown tool"));
+	}
+
+	#[test]
+	fn tells_a_missing_endpoint_from_a_missing_method() {
+		// MCP turned off, or a Zotero without the endpoint
+		assert!(matches!(parse(404, "MCP is not enabled\n"), Err(Error::NoEndpoint)));
+		assert!(matches!(parse(404, "No endpoint found\n"), Err(Error::NoEndpoint)));
+
+		let unknown = parse(
+			404,
+			r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found: resources/read"}}"#,
+		);
+		assert!(matches!(unknown, Err(Error::Other(text)) if text == "Zotero: Method not found: resources/read"));
 	}
 
 	#[test]
