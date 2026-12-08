@@ -1,7 +1,9 @@
-//! Locating the Zotero profile whose sidecar we read.
+//! Locating the Zotero profile whose sidecar and tools.json we read.
 //!
-//! The profile root is the directory that holds `profiles.ini`. The default
-//! profile is chosen the same way as `Zotero.Profile.getDefaultInProfilesDir()`
+//! The profile root is the directory that holds `profiles.ini`. Without
+//! `--profile`, the first profile a running Zotero uses is chosen, trying the
+//! default profile first, or the default profile if Zotero isn't running. The
+//! default is chosen the same way as `Zotero.Profile.getDefaultInProfilesDir()`
 //! in chrome/content/zotero/xpcom/profile.js: the section with `Default=1`,
 //! otherwise the last section.
 
@@ -47,42 +49,89 @@ fn linux_profile_root(home: &Path, xdg_config_home: Option<PathBuf>, force_legac
 	config.join("zotero/zotero")
 }
 
-/// The default profile directory under `root`, or `None` if `profiles.ini`
-/// is missing or names no existing profile. Other read failures are errors,
-/// so they aren't mistaken for Zotero never having run.
-pub fn default_profile(root: &Path) -> std::io::Result<Option<PathBuf>> {
+/// The profile directories listed in `profiles.ini` under `root` that exist,
+/// the default profile first, then in file order. Empty if `profiles.ini` is
+/// missing. Other read failures are errors, so they aren't mistaken for Zotero
+/// never having run.
+pub fn profiles(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 	match std::fs::read_to_string(root.join("profiles.ini")) {
-		Ok(ini) => Ok(default_profile_from_ini(root, &ini)),
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+		Ok(ini) => Ok(profiles_from_ini(root, &ini)),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
 		Err(e) => Err(e),
 	}
 }
 
-fn default_profile_from_ini(root: &Path, ini: &str) -> Option<PathBuf> {
+fn profiles_from_ini(root: &Path, ini: &str) -> Vec<PathBuf> {
 	let mut sections: Vec<Vec<(String, String)>> = Vec::new();
-	let mut current: Option<usize> = None;
 	let mut default: Option<usize> = None;
 	for line in ini.lines() {
 		let line = line.trim();
 		if line.starts_with('[') && line.ends_with(']') {
 			sections.push(Vec::new());
-			current = Some(sections.len() - 1);
-		} else if let (Some(i), Some((key, value))) = (current, line.split_once('=')) {
-			if key == "Default" && value == "1" {
-				default = Some(i);
-			}
-			sections[i].push((key.to_string(), value.to_string()));
+		} else if let (Some(section), Some((key, value))) = (sections.last_mut(), line.split_once('=')) {
+			section.push((key.to_string(), value.to_string()));
 		}
 	}
-	let section = &sections[default.or(current)?];
-	let get = |name: &str| section.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-	let path = get("Path")?;
-	let dir = if get("IsRelative") == Some("1") {
-		path.split('/').fold(root.to_path_buf(), |dir, part| dir.join(part))
-	} else {
-		PathBuf::from(path)
+	for (i, section) in sections.iter().enumerate() {
+		if section.iter().any(|(k, v)| k == "Default" && v == "1") {
+			default = Some(i);
+		}
+	}
+	// Without a Default=1 section, the last section is the default
+	if let Some(i) = default.or(sections.len().checked_sub(1)) {
+		let section = sections.remove(i);
+		sections.insert(0, section);
+	}
+	sections
+		.iter()
+		.filter_map(|section| {
+			let get = |name: &str| section.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+			let path = get("Path")?;
+			let dir = if get("IsRelative") == Some("1") {
+				path.split('/').fold(root.to_path_buf(), |dir, part| dir.join(part))
+			} else {
+				PathBuf::from(path)
+			};
+			dir.is_dir().then_some(dir)
+		})
+		.collect()
+}
+
+/// The first of `profiles` that a running Zotero uses, or else the first.
+pub fn current(profiles: &[PathBuf]) -> Option<&PathBuf> {
+	profiles.iter().find(|dir| is_running(dir)).or(profiles.first())
+}
+
+/// Whether a running Zotero uses the profile. Gecko locks the profile while
+/// it runs, and the system releases the lock when the process exits, even
+/// after a crash.
+#[cfg(unix)]
+pub fn is_running(dir: &Path) -> bool {
+	use std::os::fd::AsRawFd;
+	// Gecko holds an fcntl write lock on .parentlock. Asking whether a read
+	// lock could be taken reports it without taking one. (flock(), which
+	// File::try_lock() uses, doesn't see fcntl locks.)
+	let Ok(file) = std::fs::File::open(dir.join(".parentlock")) else {
+		return false;
 	};
-	dir.is_dir().then_some(dir)
+	// SAFETY: flock is plain old data, for which all zeroes is valid
+	let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+	lock.l_type = libc::F_RDLCK as _;
+	lock.l_whence = libc::SEEK_SET as _;
+	// SAFETY: the descriptor is open for the call, and lock is a valid flock
+	let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+	result == 0 && libc::c_int::from(lock.l_type) != libc::c_int::from(libc::F_UNLCK)
+}
+
+/// Whether a running Zotero uses the profile. Gecko keeps parent.lock open
+/// without sharing it while it runs.
+#[cfg(windows)]
+pub fn is_running(dir: &Path) -> bool {
+	const ERROR_SHARING_VIOLATION: i32 = 32;
+	matches!(
+		std::fs::File::open(dir.join("parent.lock")),
+		Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+	)
 }
 
 #[cfg(test)]
@@ -90,32 +139,45 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn picks_default_section_over_last() {
+	fn lists_the_default_profile_first() {
 		let root = tempfile::tempdir().unwrap();
 		let root = root.path();
-		std::fs::create_dir_all(root.join("Profiles/abc.default")).unwrap();
-		std::fs::create_dir_all(root.join("Profiles/xyz.other")).unwrap();
+		for name in ["a.first", "b.default", "c.last"] {
+			std::fs::create_dir_all(root.join("Profiles").join(name)).unwrap();
+		}
 		let ini = "[General]\nStartWithLastProfile=1\n\n\
-			[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/abc.default\nDefault=1\n\n\
-			[Profile1]\nName=other\nIsRelative=1\nPath=Profiles/xyz.other\n";
+			[Profile0]\nName=first\nIsRelative=1\nPath=Profiles/a.first\n\n\
+			[Profile1]\nName=default\nIsRelative=1\nPath=Profiles/b.default\nDefault=1\n\n\
+			[Profile2]\nName=last\nIsRelative=1\nPath=Profiles/c.last\n";
+		let dir = |name| root.join("Profiles").join(name);
 		assert_eq!(
-			default_profile_from_ini(root, ini),
-			Some(root.join("Profiles").join("abc.default"))
+			profiles_from_ini(root, ini),
+			[dir("b.default"), dir("a.first"), dir("c.last")]
 		);
 
-		// Without Default=1, the last section wins
+		// Without Default=1, the last section is the default
 		let ini = ini.replace("Default=1\n", "");
 		assert_eq!(
-			default_profile_from_ini(root, &ini),
-			Some(root.join("Profiles").join("xyz.other"))
+			profiles_from_ini(root, &ini),
+			[dir("c.last"), dir("a.first"), dir("b.default")]
 		);
 	}
 
 	#[test]
-	fn missing_profile_dir_is_none() {
+	fn leaves_out_missing_profile_dirs() {
 		let root = tempfile::tempdir().unwrap();
 		let ini = "[Profile0]\nIsRelative=1\nPath=Profiles/gone\nDefault=1\n";
-		assert_eq!(default_profile_from_ini(root.path(), ini), None);
+		assert!(profiles_from_ini(root.path(), ini).is_empty());
+	}
+
+	#[test]
+	fn a_profile_nothing_locked_is_not_running() {
+		let dir = tempfile::tempdir().unwrap();
+		assert!(!is_running(dir.path()));
+		// Left behind by a Zotero that has quit
+		std::fs::write(dir.path().join(".parentlock"), "").unwrap();
+		std::fs::write(dir.path().join("parent.lock"), "").unwrap();
+		assert!(!is_running(dir.path()));
 	}
 
 	#[cfg(not(any(target_os = "macos", target_os = "windows")))]

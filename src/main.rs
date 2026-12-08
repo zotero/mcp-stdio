@@ -1,9 +1,14 @@
 //! zotero-mcp-stdio: a stdio MCP server that AI apps launch, which forwards
 //! tool calls to the MCP endpoint of a running Zotero.
 //!
-//! - Tool definitions come from `tools.json` next to the executable, so the
-//!   list is available even when Zotero isn't running. So do the server
-//!   instructions, if Zotero gives any; otherwise the built-in ones are used.
+//! - It uses the profile of a running Zotero, or the default profile if
+//!   Zotero isn't running (see profile.rs).
+//! - Tool definitions come from `tools.json`, which Zotero writes into its
+//!   profile directory, so the list is available even when Zotero isn't
+//!   running. So do the server instructions, if Zotero gives any; otherwise
+//!   the built-in ones are used. The file is checked again every minute and
+//!   after each call, and the AI app is told when the list changes, e.g.
+//!   because another Zotero version started.
 //! - Tool calls are forwarded to `http://127.0.0.1:<port>/mcp`. The port and
 //!   the command that starts Zotero come from the sidecar file Zotero writes
 //!   into its profile directory on every launch.
@@ -19,19 +24,22 @@ use clap::Parser;
 use rmcp::model::{
 	CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, InputRequiredResult,
 	JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion, RequestMetaObject, ServerCapabilities,
-	ServerConfig, Tool,
+	ServerConfig, SubscriptionFilter, Tool,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 const DOWNLOAD_URL: &str = "https://www.zotero.org/download/";
+const TOOLS_FILE: &str = "tools.json";
+/// How often tools.json is checked for changes, besides after each call
+const TOOLS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Server instructions, unless `tools.json` has its own. Apps that load tool
 /// definitions only when the model searches for them show these up front, so
@@ -47,10 +55,12 @@ const DEFAULT_INSTRUCTIONS: &str = "Zotero is the user's reference manager: thei
 #[derive(Parser)]
 #[command(version)]
 struct Options {
-	/// Zotero profile directory [default: the default profile in profiles.ini]
+	/// Zotero profile directory, for when several Zoteros run at once
+	/// [default: the profile of a running Zotero, or the default profile in
+	/// profiles.ini]
 	#[arg(long = "profile", value_name = "DIR")]
 	profile_dir: Option<PathBuf>,
-	/// Tool definitions [default: tools.json next to this executable]
+	/// Tool definitions [default: tools.json in the profile]
 	#[arg(long = "tools", value_name = "FILE")]
 	tools_file: Option<PathBuf>,
 	/// Longest time one tool call may take, including starting Zotero. Calls
@@ -62,7 +72,7 @@ struct Options {
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
-	#[error("can't locate tools.json next to the executable; pass --tools")]
+	#[error("no Zotero profile has tools.json; open Zotero once, or pass --tools")]
 	NoToolsPath,
 	#[error("can't read tool definitions from {path}: {source}")]
 	ToolsUnreadable { path: PathBuf, source: std::io::Error },
@@ -89,11 +99,35 @@ struct ToolsFile {
 	tools: Vec<Tool>,
 }
 
-fn load_tools(path: &Path) -> Result<ToolsFile, StartupError> {
-	let text = std::fs::read_to_string(path).map_err(|source| StartupError::ToolsUnreadable {
+/// The tools and instructions being served, and the tools.json they're from
+struct Catalog {
+	text: String,
+	instructions: String,
+	tools: Vec<Tool>,
+}
+
+/// The tools.json to use: `--tools`, or else the current profile's, or else
+/// the first profile's that has one, e.g. if Zotero isn't running and has
+/// only been used with MCP in another profile.
+fn find_tools_file(tools_file: Option<&Path>, profiles: &[PathBuf]) -> Option<PathBuf> {
+	if let Some(path) = tools_file {
+		return Some(path.to_owned());
+	}
+	let in_profile = |dir: &PathBuf| dir.join(TOOLS_FILE);
+	profile::current(profiles)
+		.map(in_profile)
+		.filter(|path| path.is_file())
+		.or_else(|| profiles.iter().map(in_profile).find(|path| path.is_file()))
+}
+
+fn read_tools(path: &Path) -> Result<String, StartupError> {
+	std::fs::read_to_string(path).map_err(|source| StartupError::ToolsUnreadable {
 		path: path.to_owned(),
 		source,
-	})?;
+	})
+}
+
+fn parse_tools(path: &Path, text: String) -> Result<Catalog, StartupError> {
 	let file: ToolsFile = serde_json::from_str(&text).map_err(|source| StartupError::ToolsInvalid {
 		path: path.to_owned(),
 		source,
@@ -121,15 +155,22 @@ fn load_tools(path: &Path) -> Result<ToolsFile, StartupError> {
 			return Err(invalid("inputSchema must have \"type\": \"object\""));
 		}
 	}
-	Ok(file)
+	Ok(Catalog {
+		instructions: file.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_owned()),
+		tools: file.tools,
+		text,
+	})
 }
 
 struct Server {
-	instructions: String,
-	tools: Vec<Tool>,
-	/// From `--profile`. Otherwise the default profile is looked up on every
-	/// call, so a profile created after this server started is found.
+	catalog: RwLock<Catalog>,
+	/// From `--tools`
+	tools_file: Option<PathBuf>,
+	/// From `--profile`. Otherwise the profile is looked up on every call, so
+	/// a profile created or started after this server started is found.
 	profile_dir: Option<PathBuf>,
+	/// Sent when the tool list changes
+	tools_changed: watch::Sender<()>,
 	client: zotero::Client,
 	call_timeout: Duration,
 	/// Held while starting Zotero, so concurrent calls start it once.
@@ -137,6 +178,41 @@ struct Server {
 }
 
 impl Server {
+	/// The profiles to choose from: `--profile`, or those in profiles.ini
+	fn profiles(&self) -> std::io::Result<Vec<PathBuf>> {
+		match &self.profile_dir {
+			Some(dir) => Ok(vec![dir.clone()]),
+			None => profile::profile_root().map_or(Ok(Vec::new()), |root| profile::profiles(&root)),
+		}
+	}
+
+	/// Serve the current tools.json if it changed, and tell the AI app. A
+	/// file that can't be used is logged, and the current tools stay.
+	fn check_tools(&self) {
+		let profiles = self.profiles().unwrap_or_else(|e| {
+			tracing::warn!("{e}");
+			Vec::new()
+		});
+		let Some(path) = find_tools_file(self.tools_file.as_deref(), &profiles) else {
+			return;
+		};
+		let catalog = read_tools(&path).and_then(|text| {
+			if text == self.catalog.read().unwrap().text {
+				return Ok(None);
+			}
+			parse_tools(&path, text).map(Some)
+		});
+		match catalog {
+			Ok(None) => {}
+			Ok(Some(catalog)) => {
+				tracing::info!("tools changed in {}", path.display());
+				*self.catalog.write().unwrap() = catalog;
+				self.tools_changed.send_replace(());
+			}
+			Err(e) => tracing::warn!("{e}"),
+		}
+	}
+
 	/// The sidecar Zotero wrote, `Ok(None)` if there's none, or a message for
 	/// the model if it exists but can't be used.
 	fn read_sidecar(&self) -> Result<Option<sidecar::Sidecar>, String> {
@@ -147,15 +223,9 @@ impl Server {
 				rewrites them."
 			)
 		};
-		let profile_dir = match &self.profile_dir {
-			Some(dir) => Some(dir.clone()),
-			None => match profile::profile_root() {
-				Some(root) => profile::default_profile(&root).map_err(|e| unusable(&e))?,
-				None => None,
-			},
-		};
-		match profile_dir {
-			Some(dir) => sidecar::read(&dir).map_err(|e| unusable(&e)),
+		let profiles = self.profiles().map_err(|e| unusable(&e))?;
+		match profile::current(&profiles) {
+			Some(dir) => sidecar::read(dir).map_err(|e| unusable(&e)),
 			None => Ok(None),
 		}
 	}
@@ -328,9 +398,13 @@ fn spawn_detached(command: &str, args: &[String]) -> std::io::Result<()> {
 
 impl ServerHandler for Server {
 	fn get_info(&self) -> ServerConfig {
-		let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+		let capabilities = ServerCapabilities::builder()
+			.enable_tools()
+			.enable_tool_list_changed()
+			.build();
+		let mut info = ServerConfig::new(capabilities);
 		info.server_info = Implementation::new("zotero", env!("CARGO_PKG_VERSION"));
-		info.with_instructions(self.instructions.clone())
+		info.with_instructions(self.catalog.read().unwrap().instructions.clone())
 	}
 
 	async fn list_tools(
@@ -338,7 +412,45 @@ impl ServerHandler for Server {
 		_request: Option<PaginatedRequestParams>,
 		_context: RequestContext<RoleServer>,
 	) -> Result<ListToolsResult, McpError> {
-		Ok(ListToolsResult::with_all_items(self.tools.clone()))
+		Ok(ListToolsResult::with_all_items(
+			self.catalog.read().unwrap().tools.clone(),
+		))
+	}
+
+	/// Tell a pre-2026 client when the tool list changes
+	async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+		let mut changed = self.tools_changed.subscribe();
+		let peer = context.peer;
+		tokio::spawn(async move {
+			while changed.changed().await.is_ok() {
+				if peer.notify_tool_list_changed().await.is_err() {
+					break;
+				}
+			}
+		});
+	}
+
+	fn accepted_subscription_filter(&self, _requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+		Some(SubscriptionFilter::builder().tools_list_changed().build())
+	}
+
+	/// Tell a 2026-07-28 client that subscribed when the tool list changes
+	async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+		let mut changed = self.tools_changed.subscribe();
+		if context.accepted().tools_list_changed != Some(true) {
+			context.cancelled().await;
+			return Ok(());
+		}
+		loop {
+			tokio::select! {
+				() = context.cancelled() => return Ok(()),
+				result = changed.changed() => {
+					if result.is_err() || context.sink().notify_tool_list_changed().await.is_err() {
+						return Ok(());
+					}
+				}
+			}
+		}
 	}
 
 	async fn call_tool(
@@ -346,7 +458,27 @@ impl ServerHandler for Server {
 		request: CallToolRequestParams,
 		context: RequestContext<RoleServer>,
 	) -> Result<CallToolResponse, McpError> {
-		if !self.tools.iter().any(|tool| tool.name == request.name) {
+		let response = self.call_known_tool(request, context).await;
+		// A call can be the first sign that a different Zotero is running
+		self.check_tools();
+		response
+	}
+}
+
+impl Server {
+	async fn call_known_tool(
+		&self,
+		request: CallToolRequestParams,
+		context: RequestContext<RoleServer>,
+	) -> Result<CallToolResponse, McpError> {
+		let known = self
+			.catalog
+			.read()
+			.unwrap()
+			.tools
+			.iter()
+			.any(|tool| tool.name == request.name);
+		if !known {
 			return Err(McpError::invalid_params(
 				format!("Unknown tool: {}", request.name),
 				None,
@@ -389,23 +521,32 @@ async fn run(options: Options) -> Result<(), StartupError> {
 		.ok()
 		.filter(|d| !d.is_zero())
 		.ok_or(StartupError::BadTimeout)?;
-	let tools_file = match options.tools_file {
-		Some(path) => path,
-		None => std::env::current_exe()
-			.ok()
-			.and_then(|exe| Some(exe.parent()?.join("tools.json")))
-			.ok_or(StartupError::NoToolsPath)?,
-	};
-	// Fail at startup rather than serve an empty list: the AI app then shows
-	// the server as failed, with this message in its log
-	let file = load_tools(&tools_file)?;
-	let server = Arc::new(Server {
-		instructions: file.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_owned()),
-		tools: file.tools,
+	let mut server = Server {
+		catalog: RwLock::new(Catalog {
+			text: String::new(),
+			instructions: String::new(),
+			tools: Vec::new(),
+		}),
+		tools_file: options.tools_file,
 		profile_dir: options.profile_dir,
+		tools_changed: watch::channel(()).0,
 		client: zotero::Client::new(),
 		call_timeout,
 		launching: Mutex::new(()),
+	};
+	// Fail at startup rather than serve an empty list: the AI app then shows
+	// the server as failed, with this message in its log
+	let profiles = server.profiles().unwrap_or_default();
+	let tools_file = find_tools_file(server.tools_file.as_deref(), &profiles).ok_or(StartupError::NoToolsPath)?;
+	server.catalog = RwLock::new(parse_tools(&tools_file, read_tools(&tools_file)?)?);
+	let server = Arc::new(server);
+	let checker = server.clone();
+	tokio::spawn(async move {
+		let mut interval = tokio::time::interval_at(Instant::now() + TOOLS_CHECK_INTERVAL, TOOLS_CHECK_INTERVAL);
+		loop {
+			interval.tick().await;
+			checker.check_tools();
+		}
 	});
 	let service = server
 		.serve(rmcp::transport::stdio())

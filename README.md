@@ -4,7 +4,7 @@ A small stdio [MCP](https://modelcontextprotocol.io) server that AI apps (Claude
 
 It holds no Zotero logic. It:
 
-- serves the tool list from `tools.json` next to the executable, so the list is the same whether or not Zotero is running, and server instructions: built-in ones, or Zotero's from `tools.json`;
+- serves the tool list from the `tools.json` Zotero writes into its profile, so the list is there whether or not Zotero is running, and server instructions: built-in ones, or Zotero's from `tools.json`. It checks the file every minute and after each call, and tells the AI app when the list changes, e.g. because another Zotero version started;
 - forwards each tool call as MCP JSON-RPC to `POST http://127.0.0.1:<port>/mcp` on the running Zotero;
 - starts Zotero when it isn't running, using the command Zotero recorded, in its own process group, and waits for it;
 - turns every failure (Zotero not installed, not running, too old, waiting for the user to approve a request) into a tool result the model can read and relay. The one exception is a panic: release builds abort, and the AI app sees the server exit.
@@ -17,8 +17,8 @@ It speaks both protocol eras on stdio (2026-07-28 and the `initialize`-based 202
 zotero-mcp-stdio [--profile <DIR>] [--tools <FILE>] [--call-timeout <SECONDS>]
 ```
 
-- `--profile`: Zotero profile directory. Defaults to the default profile in `profiles.ini`, chosen as in `Zotero.Profile.getDefaultInProfilesDir()`. `profiles.ini` is looked up where Gecko keeps it: `~/Library/Application Support/Zotero` (macOS), `%APPDATA%\Zotero\Zotero` (Windows), and on Linux `~/.zotero/zotero` if it exists, otherwise `$XDG_CONFIG_HOME/zotero/zotero`.
-- `--tools`: tool definitions. Defaults to `tools.json` next to the executable. If it can't be read, or breaks MCP's rules for tools (names of 1–128 `A-Za-z0-9_-.` characters, unique, object input schemas), the server exits with an error, so the AI app shows it as failed rather than as having no tools.
+- `--profile`: Zotero profile directory. Only needed when several Zoteros run at once, with different profiles. Without it, the server uses the profile of a running Zotero, trying the default profile first, then the others in `profiles.ini` order; if Zotero isn't running, the default profile, chosen as in `Zotero.Profile.getDefaultInProfilesDir()`. A running Zotero is recognized by the lock Gecko holds on the profile (`.parentlock`, or `parent.lock` on Windows), so a profile outside `profiles.ini` is only used with `--profile`. `profiles.ini` is looked up where Gecko keeps it: `~/Library/Application Support/Zotero` (macOS), `%APPDATA%\Zotero\Zotero` (Windows), and on Linux `~/.zotero/zotero` if it exists, otherwise `$XDG_CONFIG_HOME/zotero/zotero`.
+- `--tools`: tool definitions. Defaults to `tools.json` in the profile, or, if it has none, in the first profile that has one. If it can't be read, or breaks MCP's rules for tools (names of 1–128 `A-Za-z0-9_-.` characters, unique, object input schemas), the server exits with an error, so the AI app shows it as failed rather than as having no tools.
 - `--call-timeout`: the longest one call may take, in seconds, including waiting for Zotero to start (default 50, under Codex's default 60-second tool limit). If the request never reached Zotero, the model is told it's safe to call again. If it did, for example while Zotero shows a consent dialog, the model is told the outcome is unknown and not to repeat the operation until it has asked the user or inspected the state with a read tool.
 
 A call the AI app cancels stops before starting Zotero or sending the request. A request already sent can't be recalled.
@@ -27,7 +27,7 @@ Logs go to stderr.
 
 ## Files Zotero provides
 
-`tools.json`, next to the executable:
+`tools.json`, in the profile directory, rewritten on every Zotero launch:
 
 ```json
 {

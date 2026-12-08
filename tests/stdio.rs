@@ -79,6 +79,8 @@ struct Session {
 	child: Child,
 	stdin: ChildStdin,
 	lines: Receiver<String>,
+	/// Messages read while waiting for another
+	unread: Vec<Value>,
 	next_id: u64,
 }
 
@@ -106,6 +108,7 @@ impl Session {
 			child,
 			stdin,
 			lines,
+			unread: Vec::new(),
 			next_id: 1,
 		}
 	}
@@ -124,17 +127,29 @@ impl Session {
 	}
 
 	fn response(&mut self, id: u64) -> Value {
+		self.message(|message| message["id"] == json!(id) && message.get("method").is_none())
+			.unwrap_or_else(|| panic!("no response to request {id} within {RESPONSE_DEADLINE:?}"))
+	}
+
+	fn notification(&mut self, method: &str) -> Value {
+		self.message(|message| message["method"] == method)
+			.unwrap_or_else(|| panic!("no {method} within {RESPONSE_DEADLINE:?}"))
+	}
+
+	/// The first message, read before or within the deadline, that matches
+	fn message(&mut self, matches: impl Fn(&Value) -> bool) -> Option<Value> {
+		if let Some(i) = self.unread.iter().position(&matches) {
+			return Some(self.unread.remove(i));
+		}
 		let deadline = Instant::now() + RESPONSE_DEADLINE;
 		loop {
 			let remaining = deadline.saturating_duration_since(Instant::now());
-			let line = self
-				.lines
-				.recv_timeout(remaining)
-				.unwrap_or_else(|_| panic!("no response to request {id} within {RESPONSE_DEADLINE:?}"));
+			let line = self.lines.recv_timeout(remaining).ok()?;
 			let message: Value = serde_json::from_str(&line).unwrap();
-			if message["id"] == json!(id) {
-				return message;
+			if matches(&message) {
+				return Some(message);
 			}
+			self.unread.push(message);
 		}
 	}
 
@@ -353,6 +368,38 @@ fn exits_with_an_error_for_missing_or_invalid_tools_json() {
 }
 
 #[test]
+fn tells_clients_in_both_protocol_eras_when_the_tools_change() {
+	let fixture = Fixture::new();
+	let zotero = FakeZotero::replying(search_reply());
+	fixture.write_sidecar(json!({ "version": 1, "port": zotero.port }));
+
+	let mut legacy = fixture.spawn();
+	legacy.initialize_legacy();
+	let mut modern = fixture.spawn();
+	modern.send_request(
+		"subscriptions/listen",
+		json!({ "notifications": { "toolsListChanged": true }, "_meta": modern_meta() }),
+	);
+	modern.notification("notifications/subscriptions/acknowledged");
+
+	// Another Zotero version starts, with another tool
+	let mut tools: Value = serde_json::from_str(TOOLS).unwrap();
+	let mut added = tools["tools"][0].clone();
+	added["name"] = json!("zotero_new_tool");
+	tools["tools"].as_array_mut().unwrap().push(added);
+	std::fs::write(fixture.path().join("tools.json"), tools.to_string()).unwrap();
+
+	// The next call notices
+	for session in [&mut legacy, &mut modern] {
+		assert_eq!(text_of(&session.call_tool("zotero_search_items", json!({}))), "3 items");
+		session.notification("notifications/tools/list_changed");
+	}
+	let listed = modern.request("tools/list", json!({ "_meta": modern_meta() }));
+	assert_eq!(listed["result"]["tools"][1]["name"], "zotero_new_tool", "{listed}");
+	assert_eq!(text_of(&modern.call_tool("zotero_new_tool", json!({}))), "3 items");
+}
+
+#[test]
 fn rejects_calls_to_tools_not_in_the_list() {
 	let fixture = Fixture::new();
 	let zotero = FakeZotero::replying(search_reply());
@@ -552,6 +599,101 @@ fn finds_a_profile_created_after_it_started() {
 
 	let response = session.call_tool("zotero_search_items", json!({}));
 	assert_eq!(text_of(&response), "3 items", "{response}");
+}
+
+/// Set by `uses_the_profile_of_a_running_zotero` to make
+/// `profile_lock_helper` lock a profile as a running Zotero does. fcntl locks
+/// held by the test's own process are invisible to it, so another process
+/// holds this one.
+const LOCK_ENV: &str = "ZOTERO_MCP_TEST_LOCK";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profile_lock_helper() {
+	use std::os::fd::AsRawFd;
+	let Some(path) = std::env::var_os(LOCK_ENV) else {
+		return;
+	};
+	let file = std::fs::OpenOptions::new()
+		.write(true)
+		.create(true)
+		.truncate(true)
+		.open(path)
+		.unwrap();
+	// SAFETY: flock is plain old data, for which all zeroes is valid
+	let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+	lock.l_type = libc::F_WRLCK as _;
+	lock.l_whence = libc::SEEK_SET as _;
+	// SAFETY: the descriptor is open, and lock is a valid flock
+	assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) }, 0);
+	println!("locked");
+	// Hold the lock until the test closes stdin
+	let _ = std::io::stdin().read_to_end(&mut Vec::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uses_the_profile_of_a_running_zotero() {
+	let fixture = Fixture::new();
+	let home = fixture.path().join("home");
+	let root = home.join(".config/zotero/zotero");
+	std::fs::create_dir_all(&root).unwrap();
+	std::fs::write(
+		root.join("profiles.ini"),
+		"[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/a.default\nDefault=1\n\n\
+		[Profile1]\nName=other\nIsRelative=1\nPath=Profiles/b.other\n",
+	)
+	.unwrap();
+	// Each profile with its own Zotero and tools
+	let mut zoteros = Vec::new();
+	for (dir, tool) in [("a.default", "zotero_default_tool"), ("b.other", "zotero_other_tool")] {
+		let dir = root.join("Profiles").join(dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let zotero = FakeZotero::replying(json!({ "content": [{ "type": "text", "text": tool }] }));
+		std::fs::write(
+			dir.join("zotero-mcp.json"),
+			json!({ "version": 1, "port": zotero.port }).to_string(),
+		)
+		.unwrap();
+		zoteros.push(zotero);
+		let tools = json!({ "tools": [{ "name": tool, "inputSchema": { "type": "object" } }] });
+		std::fs::write(dir.join("tools.json"), tools.to_string()).unwrap();
+	}
+	let spawn = || {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_zotero-mcp-stdio"));
+		command
+			.env("HOME", &home)
+			.env_remove("XDG_CONFIG_HOME")
+			.env_remove("MOZ_LEGACY_HOME");
+		Session::spawn(command)
+	};
+
+	// No Zotero is running: the default profile
+	let mut session = spawn();
+	let tools = session.request("tools/list", json!({ "_meta": modern_meta() }));
+	assert_eq!(tools["result"]["tools"][0]["name"], "zotero_default_tool", "{tools}");
+
+	// Zotero runs on the other profile
+	let mut holder = Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", "profile_lock_helper", "--nocapture"])
+		.env(LOCK_ENV, root.join("Profiles/b.other/.parentlock"))
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut output = BufReader::new(holder.stdout.take().unwrap());
+	assert!(output.by_ref().lines().any(|line| line.unwrap() == "locked"));
+
+	let mut session = spawn();
+	let tools = session.request("tools/list", json!({ "_meta": modern_meta() }));
+	assert_eq!(tools["result"]["tools"][0]["name"], "zotero_other_tool", "{tools}");
+	let response = session.call_tool("zotero_other_tool", json!({}));
+	assert_eq!(text_of(&response), "zotero_other_tool", "{response}");
+	assert!(zoteros[0].requests().is_empty());
+
+	drop(holder.stdin.take());
+	std::io::copy(&mut output, &mut std::io::sink()).unwrap();
+	assert!(holder.wait().unwrap().success());
 }
 
 // Starting Zotero
