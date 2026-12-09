@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
 description = "Stdio MCP server that connects AI apps to a running Zotero"
-repository = "https://github.com/zotero/zotero-mcp-stdio"
+repository = "https://github.com/zotero/mcp-stdio"
 publish = false
 
 [dependencies]
